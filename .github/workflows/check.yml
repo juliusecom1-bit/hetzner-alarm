@@ -31,16 +31,16 @@ jobs:
           # schon gekauft
           n=$(curl -fsS -H "$h" "$api/servers?name=band" | jq '.servers | length') || exit 1
           [ "$n" -gt 0 ] && stop
-          types=$(curl -fsS -H "$h" "$api/server_types?per_page=50") || exit 1
+          # form prüfen
+          curl -fsS -H "$h" "$api/server_types?name=cx33" | jq -c '.server_types[0].locations[0]' || exit 1
           echo "läuft"
           while [ "$SECONDS" -lt 20700 ]; do
-            dcs=$(curl -fsS -H "$h" "$api/datacenters") || { sleep 10; continue; }
-            pick=$(jq -rn --argjson t "$types" --argjson d "$dcs" '
-              ($t.server_types | map({(.id|tostring): .name}) | add) as $n
-              | [ $d.datacenters[] | select(.location.network_zone == "eu-central") as $dc
-                  | $dc.server_types.available[] | $n[tostring] as $x
-                  | select($x == "cx33" or $x == "cax21")
-                  | {t: $x, l: $dc.location.name} ]
+            types=$(curl -fsS -H "$h" "$api/server_types?per_page=50") || { sleep 10; continue; }
+            pick=$(echo "$types" | jq -r '
+              [ .server_types[] | select(.name == "cx33" or .name == "cax21") as $s
+                | $s.locations[] | select(.available == true)
+                | select(.name == "hel1" or .name == "fsn1" or .name == "nbg1")
+                | {t: $s.name, l: .name} ]
               | sort_by((if .t == "cx33" then 0 else 1 end), (if .l == "hel1" then 0 else 1 end))
               | first // empty | "\(.t) \(.l)"')
             if [ -n "$pick" ]; then
