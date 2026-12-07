@@ -1,0 +1,51 @@
+name: hetzner-alarm
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: check
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          set -euo pipefail
+          want='["cx33","cax21"]'
+          api="https://api.hetzner.cloud/v1"
+          types=$(curl -fsS -H "Authorization: Bearer $HCLOUD_TOKEN" "$api/server_types?per_page=50")
+          dcs=$(curl -fsS -H "Authorization: Bearer $HCLOUD_TOKEN" "$api/datacenters")
+          found=$(jq -rn --argjson t "$types" --argjson d "$dcs" --argjson w "$want" '
+            ($t.server_types | map({(.id|tostring): .name}) | add) as $n
+            | [ $d.datacenters[]
+                | select(.location.network_zone == "eu-central") as $dc
+                | $dc.server_types.available[]
+                | $n[tostring]
+                | select(. as $x | $w | index($x))
+                | "\(.) \($dc.location.city)" ]
+            | unique | join(", ")')
+          mkdir -p state
+          last=$(cat state/last 2>/dev/null || true)
+          echo "$found" > state/last
+          echo "frei: ${found:-nichts}"
+          # nur neu melden
+          if [ -n "$found" ] && [ "$found" != "$last" ]; then
+            curl -fsS -H "Title: Hetzner frei" -H "Priority: high" \
+              -d "Bestellbar: $found" "https://ntfy.sh/$NTFY_TOPIC"
+          fi
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: state
+          key: state-${{ github.run_id }}
