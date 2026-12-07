@@ -2,50 +2,57 @@ name: hetzner-alarm
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: alarm
+
+permissions:
+  actions: write
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
-      - uses: actions/cache/restore@v4
-        with:
-          path: state
-          key: state-${{ github.run_id }}
-          restore-keys: state-
-
       - name: check
         env:
           HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          want='["cx33","cax21"]'
+          set -uo pipefail
           api="https://api.hetzner.cloud/v1"
-          types=$(curl -fsS -H "Authorization: Bearer $HCLOUD_TOKEN" "$api/server_types?per_page=50")
-          dcs=$(curl -fsS -H "Authorization: Bearer $HCLOUD_TOKEN" "$api/datacenters")
-          found=$(jq -rn --argjson t "$types" --argjson d "$dcs" --argjson w "$want" '
-            ($t.server_types | map({(.id|tostring): .name}) | add) as $n
-            | [ $d.datacenters[]
-                | select(.location.network_zone == "eu-central") as $dc
-                | $dc.server_types.available[]
-                | $n[tostring]
-                | select(. as $x | $w | index($x))
-                | "\(.) \($dc.location.city)" ]
-            | unique | join(", ")')
-          mkdir -p state
-          last=$(cat state/last 2>/dev/null || true)
-          echo "$found" > state/last
-          echo "frei: ${found:-nichts}"
-          # nur neu melden
-          if [ -n "$found" ] && [ "$found" != "$last" ]; then
-            curl -fsS -H "Title: Hetzner frei" -H "Priority: high" \
-              -d "Bestellbar: $found" "https://ntfy.sh/$NTFY_TOPIC"
-          fi
-
-      - uses: actions/cache/save@v4
-        if: always()
-        with:
-          path: state
-          key: state-${{ github.run_id }}
+          h="Authorization: Bearer $HCLOUD_TOKEN"
+          push() { curl -fsS -H "Title: Hetzner" -H "Priority: high" -d "$1" "https://ntfy.sh/$NTFY_TOPIC" >/dev/null || true; }
+          stop() { gh workflow disable hetzner-alarm || true; exit 0; }
+          # schon gekauft
+          n=$(curl -fsS -H "$h" "$api/servers?name=band" | jq '.servers | length') || exit 1
+          [ "$n" -gt 0 ] && stop
+          types=$(curl -fsS -H "$h" "$api/server_types?per_page=50") || exit 1
+          echo "läuft"
+          while [ "$SECONDS" -lt 20700 ]; do
+            dcs=$(curl -fsS -H "$h" "$api/datacenters") || { sleep 10; continue; }
+            pick=$(jq -rn --argjson t "$types" --argjson d "$dcs" '
+              ($t.server_types | map({(.id|tostring): .name}) | add) as $n
+              | [ $d.datacenters[] | select(.location.network_zone == "eu-central") as $dc
+                  | $dc.server_types.available[] | $n[tostring] as $x
+                  | select($x == "cx33" or $x == "cax21")
+                  | {t: $x, l: $dc.location.name} ]
+              | sort_by((if .t == "cx33" then 0 else 1 end), (if .l == "hel1" then 0 else 1 end))
+              | first // empty | "\(.t) \(.l)"')
+            if [ -n "$pick" ]; then
+              read -r t l <<< "$pick"
+              body=$(jq -n --arg t "$t" --arg l "$l" '{name: "band", server_type: $t, location: $l, image: "ubuntu-24.04"}')
+              r=$(curl -sS -H "$h" -H "Content-Type: application/json" -d "$body" "$api/servers")
+              ip=$(echo "$r" | jq -r '.server.public_net.ipv4.ip // empty')
+              err=$(echo "$r" | jq -r '.error.code // empty')
+              echo "kauf $t $l: ${ip:-$err}"
+              if [ -n "$ip" ]; then push "Gekauft: $t in $l, IP $ip"; stop; fi
+              # name vergeben
+              [ "$err" = "uniqueness_error" ] && stop
+            fi
+            sleep 10
+          done
