@@ -56,3 +56,5 @@ jobs:
             fi
             sleep 10
           done
+          # nächster lauf
+          gh workflow run hetzner-alarm --ref main || true
